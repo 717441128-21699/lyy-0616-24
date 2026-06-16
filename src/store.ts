@@ -1,6 +1,7 @@
 import {
   Board, Card, Column, Operation, BoardState, ID, User, BoardMember, UserUndoStack, PresenceInfo
 } from './types';
+import { compareOrderKeys } from './fractional-indexing';
 
 export interface IStore {
   getBoard(boardId: ID): Board | undefined;
@@ -147,7 +148,19 @@ export class InMemoryStore implements IStore {
   }
 
   getBoardState(boardId: ID): BoardState | undefined {
-    return this.boardStates.get(boardId);
+    const state = this.boardStates.get(boardId);
+    if (!state) return undefined;
+    state.columns.sort((a, b) =>
+      compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id)
+    );
+    state.cards.sort((a, b) => {
+      const colCmp = a.columnId.localeCompare(b.columnId);
+      if (colCmp !== 0) return colCmp;
+      const ordCmp = compareOrderKeys(a.orderKey, b.orderKey);
+      if (ordCmp !== 0) return ordCmp;
+      return a.id.localeCompare(b.id);
+    });
+    return state;
   }
 
   saveBoardState(boardId: ID, state: BoardState): void {

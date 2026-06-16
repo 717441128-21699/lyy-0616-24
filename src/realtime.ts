@@ -151,7 +151,8 @@ export class RealtimeServer {
     return {
       ok: true,
       state: syncResult?.fullSyncRequired ? syncResult.latestState : state,
-      operations: syncResult?.fullSyncRequired ? this.store.getAllOperations(boardId) : (syncResult?.opsToApply ?? []),
+      opsToApply: syncResult?.fullSyncRequired ? this.store.getAllOperations(boardId) : (syncResult?.opsToApply ?? []),
+      acceptedOps: syncResult?.acceptedOps ?? [],
       rejectedOps: syncResult?.rejectedOps ?? [],
       fullSyncRequired: syncResult?.fullSyncRequired ?? false,
       latestVersionVector: syncResult?.latestVersionVector ?? state.versionVector,
@@ -212,7 +213,11 @@ export class RealtimeServer {
         ok: false,
         error: result.error,
         code: 'OPERATION_REJECTED',
-        conflict: result.conflict
+        conflict: result.conflict,
+        rollbackSnapshots: result.rollbackSnapshots,
+        winnerOp: result.conflict?.winnerOp,
+        finalSnapshot: result.conflict?.finalSnapshot,
+        latestVersionVector: result.stateAfter.versionVector
       };
     }
 
@@ -236,17 +241,14 @@ export class RealtimeServer {
 
   broadcastOperation(boardId: ID, op: Operation, sourceSocketId?: string) {
     const room = `board:${boardId}`;
-    const event = op.type === 'UPDATE_BOARD' || op.type.startsWith('DELETE')
-      ? 'op:applied'
-      : 'op:applied';
     if (sourceSocketId) {
-      this.io.to(room).except(sourceSocketId).emit(event, {
+      this.io.to(room).except(sourceSocketId).emit('op:applied', {
         boardId,
         op,
         timestamp: Date.now()
       });
     } else {
-      this.io.to(room).emit(event, {
+      this.io.to(room).emit('op:applied', {
         boardId,
         op,
         timestamp: Date.now()
@@ -264,31 +266,56 @@ export class RealtimeServer {
     if (!state) throw new Error('Board not found');
 
     const rejectedOps: SyncResponse['rejectedOps'] = [];
+    const acceptedOps: SyncResponse['acceptedOps'] = [];
     const opsToApply: Operation[] = [];
 
     const relation = this.compareVVs(req.lastVersionVector, state.versionVector);
     const fullSyncRequired = relation === 'DIVERGED_TOO_MUCH' ||
       this.store.getAllOperations(req.boardId).length > 1000;
 
+    const pushAccepted = (original: Operation, applied: Operation) => {
+      acceptedOps.push({
+        opId: original.id,
+        clientOpId: original.clientOpId,
+        appliedOp: applied
+      });
+    };
+    const pushRejected = (original: Operation, reason: string, code?: string, rollbackSnapshots?: any) => {
+      rejectedOps.push({
+        opId: original.id,
+        clientOpId: original.clientOpId,
+        reason,
+        code,
+        rollbackSnapshots
+      });
+    };
+
     if (fullSyncRequired) {
       for (const pendingOp of req.pendingOps) {
         pendingOp.userId = auth.userId;
+        const memStore = this.store as any;
+        if (pendingOp.clientOpId && memStore.hasClientOp && memStore.hasClientOp(req.boardId, pendingOp.clientOpId)) {
+          pushAccepted(pendingOp, pendingOp);
+          continue;
+        }
         try {
           this.permissions.checkCanApplyOperation(auth.userId, pendingOp);
           const r = this.engine.applyOperation(pendingOp);
           if (r.success && r.appliedOp) {
             if (r.inverseOp) this.undoManager.recordInverseOp(auth.userId, req.boardId, r.inverseOp);
             this.broadcastOperation(req.boardId, r.appliedOp, socket.id);
-          } else if (!r.success) {
-            rejectedOps.push({ opId: pendingOp.id, reason: r.error ?? 'rejected' });
+            pushAccepted(pendingOp, r.appliedOp);
+          } else {
+            pushRejected(pendingOp, r.error ?? 'rejected', 'OPERATION_REJECTED', r.rollbackSnapshots);
           }
         } catch (e: any) {
-          rejectedOps.push({ opId: pendingOp.id, reason: e.message });
+          pushRejected(pendingOp, e.message, e.name === 'PermissionDeniedError' ? 'PERMISSION_DENIED' : 'ERROR');
         }
       }
       const finalState = this.store.getBoardState(req.boardId)!;
       return {
         opsToApply: [],
+        acceptedOps,
         rejectedOps,
         latestState: finalState,
         fullSyncRequired: true,
@@ -303,6 +330,7 @@ export class RealtimeServer {
       pendingOp.userId = auth.userId;
       const memStore = this.store as any;
       if (pendingOp.clientOpId && memStore.hasClientOp && memStore.hasClientOp(req.boardId, pendingOp.clientOpId)) {
+        pushAccepted(pendingOp, pendingOp);
         continue;
       }
       try {
@@ -316,17 +344,19 @@ export class RealtimeServer {
           this.broadcastOperation(req.boardId, r.appliedOp, socket.id);
           const finalOpsAfterApply = this.store.getOperationsAfter(req.boardId, this.latestVVOfOps(opsToApply));
           opsToApply.push(...finalOpsAfterApply);
-        } else if (!r.success) {
-          rejectedOps.push({ opId: pendingOp.id, reason: r.error ?? 'rejected' });
+          pushAccepted(pendingOp, r.appliedOp);
+        } else {
+          pushRejected(pendingOp, r.error ?? 'rejected', 'OPERATION_REJECTED', r.rollbackSnapshots);
         }
       } catch (e: any) {
-        rejectedOps.push({ opId: pendingOp.id, reason: e.message });
+        pushRejected(pendingOp, e.message, e.name === 'PermissionDeniedError' ? 'PERMISSION_DENIED' : 'ERROR');
       }
     }
 
     const finalState = this.store.getBoardState(req.boardId)!;
     return {
       opsToApply,
+      acceptedOps,
       rejectedOps,
       latestState: finalState,
       fullSyncRequired: false,

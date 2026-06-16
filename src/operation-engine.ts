@@ -56,14 +56,33 @@ export class OperationEngine {
     if (!state) {
       const board = this.store.getBoard(boardId);
       if (!board) throw new Error(`Board ${boardId} not found`);
+      const columns = this.store.getColumns(boardId);
+      const cards = this.store.getCards(boardId);
+      columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id));
+      cards.sort((a, b) => {
+        const colCmp = a.columnId.localeCompare(b.columnId);
+        if (colCmp !== 0) return colCmp;
+        const ordCmp = compareOrderKeys(a.orderKey, b.orderKey);
+        if (ordCmp !== 0) return ordCmp;
+        return a.id.localeCompare(b.id);
+      });
       state = {
         board: deepClone(board),
-        columns: this.store.getColumns(boardId),
-        cards: this.store.getCards(boardId),
+        columns,
+        cards,
         lamportClock: 0,
         versionVector: {}
       };
       this.store.saveBoardState(boardId, state);
+    } else {
+      state.columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id));
+      state.cards.sort((a, b) => {
+        const colCmp = a.columnId.localeCompare(b.columnId);
+        if (colCmp !== 0) return colCmp;
+        const ordCmp = compareOrderKeys(a.orderKey, b.orderKey);
+        if (ordCmp !== 0) return ordCmp;
+        return a.id.localeCompare(b.id);
+      });
     }
     return state;
   }
@@ -92,7 +111,67 @@ export class OperationEngine {
 
     if (concurrentOps.length === 0) return null;
 
-    return this.resolveConflict(incoming, concurrentOps, state);
+    const resolution = this.resolveConflict(incoming, concurrentOps, state);
+
+    const winnerOp = concurrentOps.reduce((a, b) =>
+      a.lamport > b.lamport ? a : (a.lamport === b.lamport ? (a.userId < b.userId ? a : b) : b)
+    );
+    resolution.winnerOp = winnerOp;
+
+    try {
+      resolution.finalSnapshot = this.extractSnapshotForOp(incoming, winnerOp, state);
+    } catch { /* noop */ }
+
+    return resolution;
+  }
+
+  private extractSnapshotForOp(
+    incoming: Operation,
+    winnerOp: Operation,
+    state: BoardState
+  ): ConflictResolution['finalSnapshot'] {
+    const incomingWins = !(
+      incoming.lamport < winnerOp.lamport ||
+      (incoming.lamport === winnerOp.lamport && incoming.userId < winnerOp.userId)
+    );
+
+    const effectiveOp = incomingWins ? incoming : winnerOp;
+
+    switch (effectiveOp.type) {
+      case 'MOVE_CARD': {
+        const cardId = (effectiveOp as MoveCardOp).payload.cardId;
+        const card = state.cards.find(c => c.id === cardId);
+        if (card) {
+          return { type: 'card', id: cardId, state: deepClone(card) };
+        }
+        break;
+      }
+      case 'UPDATE_CARD': {
+        const cardId = (effectiveOp as UpdateCardOp).payload.cardId;
+        const card = state.cards.find(c => c.id === cardId);
+        if (card) return { type: 'card', id: cardId, state: deepClone(card) };
+        break;
+      }
+      case 'DELETE_CARD': {
+        const cardId = (effectiveOp as DeleteCardOp).payload.cardId;
+        return { type: 'card', id: cardId, state: null as any };
+      }
+      case 'MOVE_COLUMN':
+      case 'UPDATE_COLUMN': {
+        const colId = (effectiveOp as MoveColumnOp | UpdateColumnOp).payload.columnId;
+        const col = state.columns.find(c => c.id === colId);
+        if (col) return { type: 'column', id: colId, state: deepClone(col) };
+        break;
+      }
+      case 'DELETE_COLUMN': {
+        const colId = (effectiveOp as DeleteColumnOp).payload.columnId;
+        return { type: 'column', id: colId, state: null as any };
+      }
+      case 'UPDATE_BOARD': {
+        return { type: 'board', id: state.board.id, state: deepClone(state.board) };
+      }
+    }
+    return undefined;
   }
 
   private opsConflict(a: Operation, b: Operation): boolean {
@@ -287,11 +366,32 @@ export class OperationEngine {
 
     const conflict = this.detectAndResolveConflict(op, clonedState);
     if (conflict?.discardIncoming) {
+      const rollbackSnapshots: OperationResult['rollbackSnapshots'] = [];
+      if (conflict.finalSnapshot && conflict.finalSnapshot.state) {
+        rollbackSnapshots.push(conflict.finalSnapshot as any);
+      }
+      if (conflict.finalSnapshot && conflict.finalSnapshot.type === 'card') {
+        const affectedCards = state.cards.filter(c => c.id === conflict.finalSnapshot!.id);
+        const affectedCols = new Set(affectedCards.map(c => c.columnId));
+        for (const colId of affectedCols) {
+          const col = state.columns.find(c => c.id === colId);
+          if (col) {
+            rollbackSnapshots!.push({
+              type: 'column',
+              id: colId,
+              state: state.cards
+                .filter(c => c.columnId === colId)
+                .map(c => ({ id: c.id, orderKey: c.orderKey, columnId: c.columnId }))
+            });
+          }
+        }
+      }
       return {
         success: false,
         conflict,
         stateAfter: state,
-        error: conflict.reason
+        error: conflict.reason,
+        rollbackSnapshots
       };
     }
 
@@ -492,7 +592,7 @@ export class OperationEngine {
   }
 
   private applyCreateColumn(op: CreateColumnOp, state: BoardState): InverseOperation {
-    const { columnId, title, orderKey } = op.payload;
+    const { columnId, title, orderKey, restoreCards } = op.payload;
     const column: Column = {
       id: columnId,
       title,
@@ -504,8 +604,23 @@ export class OperationEngine {
       updatedBy: op.userId
     };
     state.columns.push(column);
-    state.columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey));
+    state.columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id));
     state.board.updatedAt = op.timestamp;
+
+    const restoredCardSnapshots: Card[] = [];
+    if (restoreCards && restoreCards.length > 0) {
+      for (const cardSnap of restoreCards) {
+        if (state.cards.some(c => c.id === cardSnap.id)) continue;
+        const restored: Card = {
+          ...deepClone(cardSnap),
+          columnId,
+          updatedAt: op.timestamp,
+          updatedBy: op.userId
+        };
+        state.cards.push(restored);
+        restoredCardSnapshots.push(deepClone(restored));
+      }
+    }
 
     return {
       id: uuidv4(),
@@ -518,7 +633,9 @@ export class OperationEngine {
       payload: {
         columnId,
         columnSnapshot: deepClone(column),
-        affectedCards: []
+        affectedCards: restoredCardSnapshots.length > 0
+          ? restoredCardSnapshots
+          : state.cards.filter(c => c.columnId === columnId).map(deepClone)
       }
     };
   }
@@ -579,7 +696,8 @@ export class OperationEngine {
       payload: {
         columnId: colSnapshot.id,
         title: colSnapshot.title,
-        orderKey: colSnapshot.orderKey
+        orderKey: colSnapshot.orderKey,
+        restoreCards: cardsInCol
       }
     };
   }

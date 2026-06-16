@@ -123,6 +123,8 @@ export interface CreateColumnOp extends BaseOperation {
     columnId: ID;
     title: string;
     orderKey: string;
+    /** 仅在撤销 DELETE_COLUMN 时使用：还原该列的所有卡片快照（全字段保留） */
+    restoreCards?: Card[];
   };
 }
 
@@ -185,6 +187,14 @@ export interface ConflictResolution {
   compensatingOp?: Operation;
   strategy: 'LWW' | 'MERGE' | 'FIRST_WINS' | 'REJECT';
   reason: string;
+  /** 并发中胜出的操作详情（客户端可据此回滚 UI 到正确状态） */
+  winnerOp?: Operation;
+  /** 受影响实体（卡片/列）的最终快照，便于客户端直接应用最新值而无需重放 */
+  finalSnapshot?: {
+    type: 'card' | 'column' | 'board';
+    id: ID;
+    state: Partial<Card> | Partial<Column> | Partial<Board>;
+  };
 }
 
 export interface OperationResult {
@@ -194,6 +204,12 @@ export interface OperationResult {
   conflict?: ConflictResolution;
   stateAfter: BoardState;
   error?: string;
+  /** 当操作被拒绝时，供客户端回滚 UI 的权威实体快照（与服务端最终态一致） */
+  rollbackSnapshots?: Array<{
+    type: 'card' | 'column' | 'board';
+    id: ID;
+    state: any;
+  }>;
 }
 
 export interface BoardState {
@@ -235,11 +251,20 @@ export interface SyncRequest {
 }
 
 export interface SyncResponse {
-  /** 需要客户端应用的操作 */
+  /** 远端补发操作：其他用户在我离线期间做的、我需要重新应用到 UI 的操作 */
   opsToApply: Operation[];
-  /** 客户端被拒绝的操作（带原因） */
-  rejectedOps: Array<{ opId: ID; reason: string }>;
-  /** 服务端最新状态快照 */
+  /** 本地接受操作：我在离线期间提交、服务端也成功接收的操作（前端可从 pending 队列中移除） */
+  acceptedOps: Array<{ opId: ID; clientOpId?: string; appliedOp: Operation }>;
+  /** 本地拒绝操作：我在离线期间提交、但服务端因冲突或权限拒绝的操作（前端需回滚对应 UI） */
+  rejectedOps: Array<{
+    opId: ID;
+    clientOpId?: string;
+    reason: string;
+    code?: string;
+    /** 服务端当前该实体的最终状态，前端可直接覆盖 */
+    rollbackSnapshots?: OperationResult['rollbackSnapshots'];
+  }>;
+  /** 服务端最新状态快照（全量同步模式下发） */
   latestState?: BoardState;
   /** 需要全量同步 */
   fullSyncRequired: boolean;
