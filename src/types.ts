@@ -82,10 +82,13 @@ export interface CreateCardOp extends BaseOperation {
     columnId: ID;
     title: string;
     description?: string;
-    orderKey: string;
+    /** 客户端可传，服务端会用 afterCardId 重新生成，忽略此值 */
+    orderKey?: string;
     labels?: string[];
     dueDate?: number;
     assignees?: ID[];
+    /** 服务端根据此字段在目标列中定位插入点，null=列首 */
+    afterCardId?: ID | null;
   };
 }
 
@@ -112,8 +115,12 @@ export interface MoveCardOp extends BaseOperation {
     cardId: ID;
     fromColumnId: ID;
     toColumnId: ID;
-    prevOrderKey: string;
-    newOrderKey: string;
+    /** 客户端可传旧值，服务端从状态中读取 */
+    prevOrderKey?: string;
+    /** 客户端可传，服务端会用 afterCardId 重新生成，忽略此值 */
+    newOrderKey?: string;
+    /** 服务端根据此字段在目标列中定位插入点，null=列首 */
+    afterCardId?: ID | null;
   };
 }
 
@@ -122,9 +129,12 @@ export interface CreateColumnOp extends BaseOperation {
   payload: {
     columnId: ID;
     title: string;
-    orderKey: string;
+    /** 客户端可传，服务端会用 afterColumnId 重新生成 */
+    orderKey?: string;
     /** 仅在撤销 DELETE_COLUMN 时使用：还原该列的所有卡片快照（全字段保留） */
     restoreCards?: Card[];
+    /** 服务端根据此字段在列列表中定位插入点，null=最前 */
+    afterColumnId?: ID | null;
   };
 }
 
@@ -151,8 +161,12 @@ export interface MoveColumnOp extends BaseOperation {
   type: 'MOVE_COLUMN';
   payload: {
     columnId: ID;
-    prevOrderKey: string;
-    newOrderKey: string;
+    /** 客户端可传旧值，服务端从状态中读取 */
+    prevOrderKey?: string;
+    /** 客户端可传，服务端会用 afterColumnId 重新生成 */
+    newOrderKey?: string;
+    /** 服务端根据此字段在列列表中定位插入点，null=最前 */
+    afterColumnId?: ID | null;
   };
 }
 

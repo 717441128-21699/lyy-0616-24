@@ -212,7 +212,7 @@ export class RealtimeServer {
       return {
         ok: false,
         error: result.error,
-        code: 'OPERATION_REJECTED',
+        code: 'OPERATION_REJECTED' as string,
         conflict: result.conflict,
         rollbackSnapshots: result.rollbackSnapshots,
         winnerOp: result.conflict?.winnerOp,

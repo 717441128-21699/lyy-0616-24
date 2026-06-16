@@ -6,7 +6,7 @@ import {
 } from './types';
 import { IStore, InMemoryStore } from './store';
 import { v4 as uuidv4 } from 'uuid';
-import { compareOrderKeys } from './fractional-indexing';
+import { compareOrderKeys, generateKeyBetween } from './fractional-indexing';
 
 export function compareVersionVectors(
   a: Record<ID, number>,
@@ -238,21 +238,12 @@ export class OperationEngine {
     switch (incoming.type) {
       case 'MOVE_CARD': {
         if (latest.type === 'MOVE_CARD') {
-          if (incoming.lamport < latest.lamport ||
-              (incoming.lamport === latest.lamport && incoming.userId < latest.userId)) {
-            return {
-              resolved: true,
-              discardIncoming: true,
-              strategy: 'LWW',
-              reason: `Card move conflict: user ${latest.userId}'s move won (LWW by lamport)`
-            };
-          } else {
-            return {
-              resolved: true,
-              strategy: 'LWW',
-              reason: `Card move conflict: applying incoming (LWW, newer lamport)`
-            };
-          }
+          return {
+            resolved: true,
+            discardIncoming: true,
+            strategy: 'FIRST_WINS',
+            reason: `Card move conflict: first move by user ${latest.userId} to column ${(latest as MoveCardOp).payload.toColumnId} wins; incoming from user ${incoming.userId} rejected`
+          };
         }
         if (latest.type === 'DELETE_CARD') {
           return {
@@ -361,39 +352,32 @@ export class OperationEngine {
     const clonedState = deepClone(state);
 
     this.incrementClock(clonedState, op.userId, op.lamport, op.versionVector);
-    op.lamport = clonedState.lamportClock;
-    op.versionVector = { ...clonedState.versionVector };
 
     const conflict = this.detectAndResolveConflict(op, clonedState);
+
+    const preconditionCheck = this.checkPreconditions(op, clonedState);
+    if (preconditionCheck) {
+      return {
+        success: false,
+        conflict: preconditionCheck.conflict,
+        stateAfter: state,
+        error: preconditionCheck.error,
+        rollbackSnapshots: this.buildRollbackSnapshots(preconditionCheck.conflict, state)
+      };
+    }
+
     if (conflict?.discardIncoming) {
-      const rollbackSnapshots: OperationResult['rollbackSnapshots'] = [];
-      if (conflict.finalSnapshot && conflict.finalSnapshot.state) {
-        rollbackSnapshots.push(conflict.finalSnapshot as any);
-      }
-      if (conflict.finalSnapshot && conflict.finalSnapshot.type === 'card') {
-        const affectedCards = state.cards.filter(c => c.id === conflict.finalSnapshot!.id);
-        const affectedCols = new Set(affectedCards.map(c => c.columnId));
-        for (const colId of affectedCols) {
-          const col = state.columns.find(c => c.id === colId);
-          if (col) {
-            rollbackSnapshots!.push({
-              type: 'column',
-              id: colId,
-              state: state.cards
-                .filter(c => c.columnId === colId)
-                .map(c => ({ id: c.id, orderKey: c.orderKey, columnId: c.columnId }))
-            });
-          }
-        }
-      }
       return {
         success: false,
         conflict,
         stateAfter: state,
         error: conflict.reason,
-        rollbackSnapshots
+        rollbackSnapshots: this.buildRollbackSnapshots(conflict, state)
       };
     }
+
+    op.lamport = clonedState.lamportClock;
+    op.versionVector = { ...clonedState.versionVector };
 
     const opToApply = conflict?.modifiedOperation ?? op;
     let inverseOp: InverseOperation | undefined;
@@ -449,6 +433,98 @@ export class OperationEngine {
     };
   }
 
+  private computeCardOrderKey(columnId: ID, afterCardId: ID | null | undefined, state: BoardState): string {
+    const colCards = state.cards
+      .filter(c => c.columnId === columnId)
+      .sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id));
+    if (colCards.length === 0) return generateKeyBetween(null, null);
+    if (!afterCardId) {
+      return generateKeyBetween(null, colCards[0].orderKey);
+    }
+    const afterIdx = colCards.findIndex(c => c.id === afterCardId);
+    if (afterIdx === -1) {
+      return generateKeyBetween(null, colCards[0].orderKey);
+    }
+    const afterCard = colCards[afterIdx];
+    const nextCard = afterIdx + 1 < colCards.length ? colCards[afterIdx + 1] : null;
+    return generateKeyBetween(afterCard.orderKey, nextCard?.orderKey ?? null);
+  }
+
+  private computeColumnOrderKey(afterColumnId: ID | null | undefined, state: BoardState): string {
+    const cols = state.columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id));
+    if (cols.length === 0) return generateKeyBetween(null, null);
+    if (!afterColumnId) {
+      return generateKeyBetween(null, cols[0].orderKey);
+    }
+    const afterIdx = cols.findIndex(c => c.id === afterColumnId);
+    if (afterIdx === -1) {
+      return generateKeyBetween(null, cols[0].orderKey);
+    }
+    const afterCol = cols[afterIdx];
+    const nextCol = afterIdx + 1 < cols.length ? cols[afterIdx + 1] : null;
+    return generateKeyBetween(afterCol.orderKey, nextCol?.orderKey ?? null);
+  }
+
+  private checkPreconditions(op: Operation, state: BoardState): { error: string; conflict: ConflictResolution } | null {
+    if (op.type === 'MOVE_CARD') {
+      const moveOp = op as MoveCardOp;
+      const card = state.cards.find(c => c.id === moveOp.payload.cardId);
+      if (!card) return null;
+      if (card.columnId !== moveOp.payload.fromColumnId) {
+        return {
+          error: `Card ${moveOp.payload.cardId} is no longer in column ${moveOp.payload.fromColumnId}; moved to ${card.columnId} by another user`,
+          conflict: {
+            resolved: true,
+            discardIncoming: true,
+            strategy: 'FIRST_WINS',
+            reason: `Card was already moved to column ${card.columnId} by another user`,
+            winnerOp: undefined,
+            finalSnapshot: { type: 'card', id: card.id, state: deepClone(card) }
+          }
+        };
+      }
+    }
+    if (op.type === 'UPDATE_CARD') {
+      const updOp = op as UpdateCardOp;
+      const card = state.cards.find(c => c.id === updOp.payload.cardId);
+      if (!card) {
+        return {
+          error: `Card ${updOp.payload.cardId} not found (may have been deleted)`,
+          conflict: {
+            resolved: true, discardIncoming: true, strategy: 'FIRST_WINS',
+            reason: 'Card was deleted by another user',
+            finalSnapshot: { type: 'card', id: updOp.payload.cardId, state: null as any }
+          }
+        };
+      }
+    }
+    return null;
+  }
+
+  private buildRollbackSnapshots(conflict: ConflictResolution | undefined, state: BoardState): OperationResult['rollbackSnapshots'] {
+    const snapshots: OperationResult['rollbackSnapshots'] = [];
+    if (!conflict) return snapshots;
+    if (conflict.finalSnapshot && conflict.finalSnapshot.state) {
+      snapshots.push(conflict.finalSnapshot as any);
+    }
+    if (conflict.finalSnapshot && conflict.finalSnapshot.type === 'card') {
+      const cardId = conflict.finalSnapshot.id;
+      const affectedCards = state.cards.filter(c => c.id === cardId);
+      const affectedCols = new Set(affectedCards.map(c => c.columnId));
+      for (const colId of affectedCols) {
+        snapshots.push({
+          type: 'column',
+          id: colId,
+          state: state.cards
+            .filter(c => c.columnId === colId)
+            .sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id))
+            .map(c => ({ id: c.id, orderKey: c.orderKey, columnId: c.columnId, title: c.title }))
+        });
+      }
+    }
+    return snapshots;
+  }
+
   private persistStateToEntities(state: BoardState) {
     this.store.saveBoard(state.board);
     for (const col of state.columns) {
@@ -460,7 +536,8 @@ export class OperationEngine {
   }
 
   private applyCreateCard(op: CreateCardOp, state: BoardState): InverseOperation {
-    const { cardId, columnId, title, description, orderKey, labels, dueDate, assignees } = op.payload;
+    const { cardId, columnId, title, description, labels, dueDate, assignees, afterCardId } = op.payload;
+    const orderKey = this.computeCardOrderKey(columnId, afterCardId, state);
     const card: Card = {
       id: cardId,
       title,
@@ -477,6 +554,9 @@ export class OperationEngine {
     };
     state.cards.push(card);
     this.sortCardsInColumn(state, columnId);
+
+    (op.payload as any).orderKey = orderKey;
+    (op.payload as any).afterCardId = afterCardId ?? null;
 
     return {
       id: uuidv4(),
@@ -532,6 +612,8 @@ export class OperationEngine {
     if (idx === -1) throw new Error(`Card ${op.payload.cardId} not found`);
     const snapshot = deepClone(state.cards[idx]);
     const columnId = snapshot.columnId;
+    const beforeCard = idx > 0 && state.cards[idx - 1].columnId === columnId
+      ? state.cards[idx - 1] : null;
     state.cards.splice(idx, 1);
 
     return {
@@ -548,6 +630,7 @@ export class OperationEngine {
         title: snapshot.title,
         description: snapshot.description,
         orderKey: snapshot.orderKey,
+        afterCardId: beforeCard?.id ?? null,
         labels: snapshot.labels,
         dueDate: snapshot.dueDate,
         assignees: snapshot.assignees
@@ -563,10 +646,16 @@ export class OperationEngine {
     const prevColumnId = card.columnId;
     const prevOrderKey = card.orderKey;
 
+    const newOrderKey = this.computeCardOrderKey(op.payload.toColumnId, op.payload.afterCardId, state);
+
     card.columnId = op.payload.toColumnId;
-    card.orderKey = op.payload.newOrderKey;
+    card.orderKey = newOrderKey;
     card.updatedAt = op.timestamp;
     card.updatedBy = op.userId;
+
+    (op.payload as any).prevOrderKey = prevOrderKey;
+    (op.payload as any).newOrderKey = newOrderKey;
+    (op.payload as any).afterCardId = op.payload.afterCardId ?? null;
 
     this.sortCardsInColumn(state, prevColumnId);
     if (prevColumnId !== op.payload.toColumnId) {
@@ -585,14 +674,18 @@ export class OperationEngine {
         cardId: op.payload.cardId,
         fromColumnId: op.payload.toColumnId,
         toColumnId: prevColumnId,
-        prevOrderKey: op.payload.newOrderKey,
-        newOrderKey: prevOrderKey
+        prevOrderKey: newOrderKey,
+        newOrderKey: prevOrderKey,
+        afterCardId: prevOrderKey
+          ? (state.cards.find(c => c.id === op.payload.cardId)?.orderKey ?? null)
+          : null
       }
     };
   }
 
   private applyCreateColumn(op: CreateColumnOp, state: BoardState): InverseOperation {
-    const { columnId, title, orderKey, restoreCards } = op.payload;
+    const { columnId, title, restoreCards, afterColumnId } = op.payload;
+    const orderKey = this.computeColumnOrderKey(afterColumnId, state);
     const column: Column = {
       id: columnId,
       title,
@@ -606,6 +699,9 @@ export class OperationEngine {
     state.columns.push(column);
     state.columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id));
     state.board.updatedAt = op.timestamp;
+
+    (op.payload as any).orderKey = orderKey;
+    (op.payload as any).afterColumnId = afterColumnId ?? null;
 
     const restoredCardSnapshots: Card[] = [];
     if (restoreCards && restoreCards.length > 0) {
@@ -707,11 +803,16 @@ export class OperationEngine {
     if (idx === -1) throw new Error(`Column ${op.payload.columnId} not found`);
 
     const prevOrderKey = state.columns[idx].orderKey;
-    state.columns[idx].orderKey = op.payload.newOrderKey;
+    const newOrderKey = this.computeColumnOrderKey(op.payload.afterColumnId, state);
+    state.columns[idx].orderKey = newOrderKey;
     state.columns[idx].updatedAt = op.timestamp;
     state.columns[idx].updatedBy = op.userId;
-    state.columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey));
+    state.columns.sort((a, b) => compareOrderKeys(a.orderKey, b.orderKey) || a.id.localeCompare(b.id));
     state.board.updatedAt = op.timestamp;
+
+    (op.payload as any).prevOrderKey = prevOrderKey;
+    (op.payload as any).newOrderKey = newOrderKey;
+    (op.payload as any).afterColumnId = op.payload.afterColumnId ?? null;
 
     return {
       id: uuidv4(),
@@ -723,7 +824,7 @@ export class OperationEngine {
       versionVector: { ...state.versionVector },
       payload: {
         columnId: op.payload.columnId,
-        prevOrderKey: op.payload.newOrderKey,
+        prevOrderKey: newOrderKey,
         newOrderKey: prevOrderKey
       }
     };
@@ -759,10 +860,11 @@ export class OperationEngine {
   }
 
   private sortCardsInColumn(state: BoardState, columnId: ID) {
-    const cardIdxs: number[] = [];
-    state.cards.forEach((c, i) => {
-      if (c.columnId === columnId) cardIdxs.push(i);
+    state.cards.sort((a, b) => {
+      if (a.columnId !== b.columnId) return a.columnId.localeCompare(b.columnId);
+      const cmp = compareOrderKeys(a.orderKey, b.orderKey);
+      if (cmp !== 0) return cmp;
+      return a.id.localeCompare(b.id);
     });
-    cardIdxs.sort((a, b) => compareOrderKeys(state.cards[a].orderKey, state.cards[b].orderKey));
   }
 }
