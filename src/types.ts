@@ -1,0 +1,257 @@
+export type ID = string;
+
+export type UserRole = 'owner' | 'editor' | 'viewer';
+
+export interface User {
+  id: ID;
+  name: string;
+  avatar?: string;
+}
+
+export interface BoardMember {
+  userId: ID;
+  role: UserRole;
+  joinedAt: number;
+}
+
+export interface Card {
+  id: ID;
+  title: string;
+  description?: string;
+  columnId: ID;
+  orderKey: string;
+  createdAt: number;
+  createdBy: ID;
+  updatedAt: number;
+  updatedBy: ID;
+  labels?: string[];
+  dueDate?: number;
+  assignees?: ID[];
+}
+
+export interface Column {
+  id: ID;
+  title: string;
+  boardId: ID;
+  orderKey: string;
+  createdAt: number;
+  createdBy: ID;
+  updatedAt: number;
+  updatedBy: ID;
+}
+
+export interface Board {
+  id: ID;
+  title: string;
+  description?: string;
+  members: BoardMember[];
+  createdAt: number;
+  createdBy: ID;
+  updatedAt: number;
+}
+
+export type OperationType =
+  | 'CREATE_CARD'
+  | 'UPDATE_CARD'
+  | 'DELETE_CARD'
+  | 'MOVE_CARD'
+  | 'CREATE_COLUMN'
+  | 'UPDATE_COLUMN'
+  | 'DELETE_COLUMN'
+  | 'MOVE_COLUMN'
+  | 'UPDATE_BOARD';
+
+export interface BaseOperation {
+  id: ID;
+  type: OperationType;
+  boardId: ID;
+  userId: ID;
+  timestamp: number;
+  /** 逻辑时钟 Lamport timestamp */
+  lamport: number;
+  /** 版本向量 - 每个用户的操作计数 */
+  versionVector: Record<ID, number>;
+  /** 客户端生成的用于幂等去重 */
+  clientOpId?: string;
+}
+
+export interface CreateCardOp extends BaseOperation {
+  type: 'CREATE_CARD';
+  payload: {
+    cardId: ID;
+    columnId: ID;
+    title: string;
+    description?: string;
+    orderKey: string;
+    labels?: string[];
+    dueDate?: number;
+    assignees?: ID[];
+  };
+}
+
+export interface UpdateCardOp extends BaseOperation {
+  type: 'UPDATE_CARD';
+  payload: {
+    cardId: ID;
+    prevValues: Partial<Card>;
+    newValues: Partial<Card>;
+  };
+}
+
+export interface DeleteCardOp extends BaseOperation {
+  type: 'DELETE_CARD';
+  payload: {
+    cardId: ID;
+    cardSnapshot: Card;
+  };
+}
+
+export interface MoveCardOp extends BaseOperation {
+  type: 'MOVE_CARD';
+  payload: {
+    cardId: ID;
+    fromColumnId: ID;
+    toColumnId: ID;
+    prevOrderKey: string;
+    newOrderKey: string;
+  };
+}
+
+export interface CreateColumnOp extends BaseOperation {
+  type: 'CREATE_COLUMN';
+  payload: {
+    columnId: ID;
+    title: string;
+    orderKey: string;
+  };
+}
+
+export interface UpdateColumnOp extends BaseOperation {
+  type: 'UPDATE_COLUMN';
+  payload: {
+    columnId: ID;
+    prevValues: Partial<Column>;
+    newValues: Partial<Column>;
+  };
+}
+
+export interface DeleteColumnOp extends BaseOperation {
+  type: 'DELETE_COLUMN';
+  payload: {
+    columnId: ID;
+    columnSnapshot: Column;
+    /** 删除列时其中的卡片快照 */
+    affectedCards: Card[];
+  };
+}
+
+export interface MoveColumnOp extends BaseOperation {
+  type: 'MOVE_COLUMN';
+  payload: {
+    columnId: ID;
+    prevOrderKey: string;
+    newOrderKey: string;
+  };
+}
+
+export interface UpdateBoardOp extends BaseOperation {
+  type: 'UPDATE_BOARD';
+  payload: {
+    prevValues: Partial<Board>;
+    newValues: Partial<Board>;
+  };
+}
+
+export type Operation =
+  | CreateCardOp
+  | UpdateCardOp
+  | DeleteCardOp
+  | MoveCardOp
+  | CreateColumnOp
+  | UpdateColumnOp
+  | DeleteColumnOp
+  | MoveColumnOp
+  | UpdateBoardOp;
+
+export type InverseOperation = Operation;
+
+export interface ConflictResolution {
+  resolved: boolean;
+  /** 是否丢弃 incoming 操作 */
+  discardIncoming?: boolean;
+  /** 是否需要修改 incoming 操作后应用 */
+  modifiedOperation?: Operation;
+  /** 是否需要额外生成补偿操作 */
+  compensatingOp?: Operation;
+  strategy: 'LWW' | 'MERGE' | 'FIRST_WINS' | 'REJECT';
+  reason: string;
+}
+
+export interface OperationResult {
+  success: boolean;
+  appliedOp?: Operation;
+  inverseOp?: InverseOperation;
+  conflict?: ConflictResolution;
+  stateAfter: BoardState;
+  error?: string;
+}
+
+export interface BoardState {
+  board: Board;
+  columns: Column[];
+  cards: Card[];
+  /** 全局逻辑时钟 */
+  lamportClock: number;
+  /** 版本向量 */
+  versionVector: Record<ID, number>;
+}
+
+export interface UserUndoStack {
+  userId: ID;
+  undoStack: InverseOperation[];
+  redoStack: Operation[];
+}
+
+export interface AuthTokenPayload {
+  userId: ID;
+  name: string;
+  iat?: number;
+  exp?: number;
+}
+
+export interface RealtimeEvent {
+  type: 'OPERATION_APPLIED' | 'CONFLICT_RESOLVED' | 'USER_CONNECTED' | 'USER_DISCONNECTED' | 'PRESENCE_UPDATE' | 'OPERATION_UNDONE' | 'OPERATION_REDONE';
+  boardId: ID;
+  timestamp: number;
+  payload: any;
+}
+
+export interface SyncRequest {
+  boardId: ID;
+  /** 客户端最后收到的版本向量 */
+  lastVersionVector: Record<ID, number>;
+  /** 客户端本地待同步的操作 */
+  pendingOps: Operation[];
+}
+
+export interface SyncResponse {
+  /** 需要客户端应用的操作 */
+  opsToApply: Operation[];
+  /** 客户端被拒绝的操作（带原因） */
+  rejectedOps: Array<{ opId: ID; reason: string }>;
+  /** 服务端最新状态快照 */
+  latestState?: BoardState;
+  /** 需要全量同步 */
+  fullSyncRequired: boolean;
+  /** 服务端最新版本向量 */
+  latestVersionVector: Record<ID, number>;
+}
+
+export interface PresenceInfo {
+  userId: ID;
+  userName: string;
+  socketId: string;
+  connectedAt: number;
+  /** 当前聚焦的卡片ID或列ID */
+  focusedOn?: { type: 'card' | 'column' | 'board'; id?: ID };
+}
