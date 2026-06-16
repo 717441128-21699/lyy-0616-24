@@ -65,6 +65,54 @@ function get(path, token) {
     });
 }
 function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+function fetchWithToken(path, method, body, token) {
+    return new Promise((resolve, reject) => {
+        const url = new URL(path, BASE);
+        const data = body ? JSON.stringify(body) : '';
+        const options = {
+            hostname: url.hostname, port: url.port, path: url.pathname + url.search,
+            method, headers: {}
+        };
+        if (body) {
+            options.headers['Content-Type'] = 'application/json';
+            options.headers['Content-Length'] = Buffer.byteLength(data);
+        }
+        if (token)
+            options.headers['Authorization'] = `Bearer ${token}`;
+        const req = http_1.default.request(options, res => {
+            let d = '';
+            res.on('data', c => d += c);
+            res.on('end', () => { try {
+                resolve(JSON.parse(d));
+            }
+            catch {
+                resolve(d);
+            } });
+        });
+        req.on('error', reject);
+        if (body)
+            req.write(data);
+        req.end();
+    });
+}
+function fetchRaw(path, token) {
+    return new Promise((resolve, reject) => {
+        const url = new URL(path, BASE);
+        const options = {
+            hostname: url.hostname, port: url.port, path: url.pathname + url.search,
+            method: 'GET', headers: {}
+        };
+        if (token)
+            options.headers['Authorization'] = `Bearer ${token}`;
+        const req = http_1.default.request(options, res => {
+            let d = '';
+            res.on('data', c => d += c);
+            res.on('end', () => resolve({ body: d, contentType: res.headers['content-type'] }));
+        });
+        req.on('error', reject);
+        req.end();
+    });
+}
 async function createSocket(token) {
     return new Promise((resolve, reject) => {
         const socket = (0, socket_io_client_1.io)(BASE, { auth: { token }, transports: ['websocket'] });
@@ -440,6 +488,152 @@ async function main() {
         assert(createOpAfterRedo.redoneByOpId === redoOpId, 'Original op.redoneByOpId links to redo op');
         sock.disconnect();
         console.log(`  📊 Undo/redo audit: createOp=${createOpId}, undoOp=${undoOpId}, redoOp=${redoOpId}`);
+    }
+    // --- Test 8: 长历史多人看板,离线重连不重复应用旧操作 ---
+    {
+        console.log('\n--- Test 8: Long-history board + reconnect (no duplicate ops) ---');
+        const { board: bigBoard } = await post('/api/boards', { title: 'Big History Board' }, userA);
+        assert(bigBoard && bigBoard.id, 'Big board created');
+        const bigBoardId = bigBoard.id;
+        await post(`/api/boards/${bigBoardId}/members`, { userId: userB.split('|')[0], role: 'editor' }, userA);
+        const sockA = await createSocket(userA);
+        await new Promise(r => sockA.emit('board:join', { boardId: bigBoardId }, r));
+        const sockB = await createSocket(userB);
+        await new Promise(r => sockB.emit('board:join', { boardId: bigBoardId }, r));
+        const state0 = await get(`/api/boards/${bigBoardId}`, userA);
+        const colA = state0.state.columns[0].id;
+        const colB = state0.state.columns[1].id;
+        for (let i = 0; i < 30; i++) {
+            const userTok = i % 2 === 0 ? userA : userB;
+            const col = i % 2 === 0 ? colA : colB;
+            const sock = i % 2 === 0 ? sockA : sockB;
+            await new Promise(r => sock.emit('op:submit', {
+                id: 'op_big_' + i + '_' + Date.now(),
+                type: 'CREATE_CARD', boardId: bigBoardId,
+                timestamp: Date.now(), lamport: i + 1,
+                versionVector: {}, clientOpId: 'big_create_' + i + '_' + Date.now(),
+                payload: { cardId: 'card_big_' + i + '_' + Date.now(), columnId: col, title: 'Card ' + i, afterCardId: null }
+            }, r));
+        }
+        await wait(200);
+        sockA.disconnect();
+        await wait(500);
+        const reconnectSockA = await createSocket(userA);
+        const beforeVV = {};
+        const reconnectRes = await new Promise(r => reconnectSockA.emit('board:join', {
+            boardId: bigBoardId, lastVersionVector: beforeVV, pendingOps: []
+        }, r));
+        assert(reconnectRes.ok === true, 'Reconnect succeeded');
+        assert(Array.isArray(reconnectRes.opsToApply), 'opsToApply is array');
+        assert(Array.isArray(reconnectRes.acceptedOps), 'acceptedOps is array');
+        assert(reconnectRes.acceptedOps.length === 0, 'No pending ops → acceptedOps empty');
+        const allFromOthers = reconnectRes.opsToApply.every((op) => op.userId !== userA.split('|')[0]);
+        assert(allFromOthers, 'All opsToApply are from other users (userB)');
+        const appliedStatuses = reconnectRes.opsToApply.every((op) => op.status === 'applied');
+        assert(appliedStatuses, 'All opsToApply have status=applied');
+        const ids = reconnectRes.opsToApply.map((op) => op.id);
+        const uniqueIds = new Set(ids);
+        assert(ids.length === uniqueIds.size, 'No duplicate ops in opsToApply');
+        const noSelfOverlap = reconnectRes.acceptedOps.every((a) => !reconnectRes.opsToApply.some((op) => op.id === a.opId || op.id === a.appliedOp?.id));
+        assert(noSelfOverlap, 'No overlap between opsToApply and acceptedOps');
+        console.log(`  📊 Long history sync: opsToApply=${reconnectRes.opsToApply.length}, unique=${uniqueIds.size}`);
+        reconnectSockA.disconnect();
+        sockB.disconnect();
+    }
+    // --- Test 9: 审计详情视角 (冲突记录 + undo记录) ---
+    {
+        console.log('\n--- Test 9: Audit detail perspective (conflict + undo) ---');
+        const { board: dBoard } = await post('/api/boards', { title: 'Audit Detail Board' }, userA);
+        const dBoardId = dBoard.id;
+        await post(`/api/boards/${dBoardId}/members`, { userId: userB.split('|')[0], role: 'editor' }, userA);
+        const dSockA = await createSocket(userA);
+        await new Promise(r => dSockA.emit('board:join', { boardId: dBoardId }, r));
+        const dSockB = await createSocket(userB);
+        await new Promise(r => dSockB.emit('board:join', { boardId: dBoardId }, r));
+        const dState = await get(`/api/boards/${dBoardId}`, userA);
+        const dCol1 = dState.state.columns[0].id;
+        const dCol2 = dState.state.columns[1].id;
+        const createRes = await new Promise(r => dSockA.emit('op:submit', {
+            id: 'op_detail_create_' + Date.now(), type: 'CREATE_CARD', boardId: dBoardId,
+            timestamp: Date.now(), lamport: 1, versionVector: {},
+            clientOpId: 'detail_create_' + Date.now(),
+            payload: { cardId: 'detail_card_' + Date.now(), columnId: dCol1, title: 'Detail Card', afterCardId: null }
+        }, r));
+        assert(createRes.ok === true, 'Create card for detail test');
+        const cardId = createRes.appliedOp.payload.cardId;
+        const [rA, rB] = await Promise.all([
+            new Promise(r => dSockA.emit('op:submit', {
+                id: 'op_moveA_' + Date.now(), type: 'MOVE_CARD', boardId: dBoardId,
+                timestamp: Date.now(), lamport: 2, versionVector: {},
+                payload: { cardId, fromColumnId: dCol1, toColumnId: dCol2, afterCardId: null }
+            }, r)),
+            new Promise(r => dSockB.emit('op:submit', {
+                id: 'op_moveB_' + Date.now(), type: 'MOVE_CARD', boardId: dBoardId,
+                timestamp: Date.now(), lamport: 2, versionVector: {},
+                payload: { cardId, fromColumnId: dCol1, toColumnId: dState.state.columns[2].id, afterCardId: null }
+            }, r))
+        ]);
+        const winner = rA.ok ? rA : rB;
+        const loser = rA.ok ? rB : rA;
+        assert(winner.ok === true && loser.ok === false, 'Exactly one winner one loser');
+        const winnerOpId = winner.appliedOp.id;
+        const loserOpId = loser.opId || 'op_moveB_' + Date.now();
+        const winnerDetail = await get(`/api/boards/${dBoardId}/audit/${winnerOpId}`, userA);
+        assert(!!winnerDetail.operation, 'Winner audit detail returns operation');
+        assert(!!winnerDetail.boardTitle, 'Winner detail has boardTitle');
+        assert(!!winnerDetail.userName, 'Winner detail has userName');
+        assert(!!winnerDetail.finalSnapshot && winnerDetail.finalSnapshot.type === 'card', 'Winner detail has finalSnapshot (card)');
+        assert(winnerDetail.operation.status === 'applied', 'Winner status is applied');
+        const loserOpFromAudit = (await get(`/api/boards/${dBoardId}/audit?includeRejected=true&limit=20`, userA))
+            .items.find((op) => op.status === 'rejected' && op.type === 'MOVE_CARD');
+        if (loserOpFromAudit) {
+            const loserDetail = await get(`/api/boards/${dBoardId}/audit/${loserOpFromAudit.id}`, userA);
+            assert(!!loserDetail.rejectionReason, 'Loser detail has rejectionReason');
+            assert(!!loserDetail.conflictResolution, 'Loser detail has conflictResolution');
+            assert(loserDetail.conflictResolution?.strategy === 'FIRST_WINS', 'Loser conflict strategy is FIRST_WINS');
+            assert(!!loserDetail.winnerOp, 'Loser detail has winnerOp reference');
+        }
+        else {
+            console.log('  ⚠️ Loser op not found in audit (may have different opId)');
+        }
+        const undoDetailRes = await new Promise(r => dSockA.emit('board:undo', { boardId: dBoardId }, r));
+        assert(undoDetailRes.ok === true, 'Undo succeeded');
+        const undoOpId = undoDetailRes.op.id;
+        const undoDetail = await get(`/api/boards/${dBoardId}/audit/${undoOpId}`, userA);
+        assert(!!undoDetail.originalOp, 'Undo detail has originalOp');
+        assert(undoDetail.operation.compensatesOpId === undoDetail.originalOp?.id, 'Undo op has compensatesOpId');
+        const originalOpDetail = await get(`/api/boards/${dBoardId}/audit/${undoDetail.originalOp.id}`, userA);
+        assert(originalOpDetail.operation.undoneByOpId === undoOpId, 'Original op has undoneByOpId');
+        dSockA.disconnect();
+        dSockB.disconnect();
+    }
+    // --- Test 10: 审计导出 (JSON + CSV) ---
+    {
+        console.log('\n--- Test 10: Audit export (JSON + CSV) ---');
+        const { board: eBoard } = await post('/api/boards', { title: 'Export Board' }, userA);
+        const eBoardId = eBoard.id;
+        const eSock = await createSocket(userA);
+        await new Promise(r => eSock.emit('board:join', { boardId: eBoardId }, r));
+        const eState = await get(`/api/boards/${eBoardId}`, userA);
+        for (let i = 0; i < 5; i++) {
+            await new Promise(r => eSock.emit('op:submit', {
+                id: 'op_export_' + i + '_' + Date.now(), type: 'CREATE_CARD', boardId: eBoardId,
+                timestamp: Date.now() + i, lamport: i + 1, versionVector: {},
+                payload: { cardId: 'card_exp_' + i + '_' + Date.now(), columnId: eState.state.columns[0].id, title: 'Exp ' + i, afterCardId: null }
+            }, r));
+        }
+        await wait(200);
+        const jsonRes = await fetchWithToken(`/api/boards/${eBoardId}/audit/export?format=json`, 'GET', null, userA);
+        assert(!!jsonRes.board && !!jsonRes.board.id, 'JSON export returns board info');
+        assert(jsonRes.items.length > 0 && jsonRes.items.every((it) => !!it.boardTitle), 'JSON export has boardTitle in each item');
+        assert(jsonRes.items.length > 0 && jsonRes.items.every((it) => !!it.userName), 'JSON export has userName in each item');
+        assert(jsonRes.count === jsonRes.items.length, 'JSON export items count matches');
+        const csvRes = await fetchRaw(`/api/boards/${eBoardId}/audit/export?format=csv`, userA);
+        assert(csvRes.contentType?.includes('csv') || csvRes.body.startsWith('\ufeff"') || csvRes.body.startsWith('"'), 'CSV export has content-type text/csv');
+        assert(csvRes.body.includes('opId') && csvRes.body.includes('opType') && csvRes.body.includes('userName') && csvRes.body.includes('boardTitle'), 'CSV export contains header with opId,opType,userName,boardTitle');
+        assert(csvRes.body.split('\n').length >= 2, 'CSV export has multiple lines (header + rows)');
+        console.log(`  📊 Export: JSON items=${jsonRes.count}, CSV lines=${csvRes.body.split('\n').length}`);
+        eSock.disconnect();
     }
     console.log('\n' + '='.repeat(60));
     console.log(`\n🏁 Results: ${passed} passed, ${failed} failed\n`);

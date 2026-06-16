@@ -99,6 +99,9 @@ httpServer.listen(PORT, () => {
   console.log(`   POST   /api/boards/:id/undo      - Undo last action`);
   console.log(`   POST   /api/boards/:id/redo      - Redo last undone`);
   console.log(`   GET    /api/boards/:id/operations- Full operation log`);
+  console.log(`   GET    /api/boards/:id/audit     - Audit query (filter+page)`);
+  console.log(`   GET    /api/boards/:id/audit/:oid- Audit detail (with links)`);
+  console.log(`   GET    /api/boards/:id/audit/export - Export audit (JSON/CSV)`);
   console.log(`\n💡 Socket.IO events:`);
   console.log(`   board:join / board:leave         - Join/leave board room`);
   console.log(`   op:submit                         - Submit collaborative operation`);

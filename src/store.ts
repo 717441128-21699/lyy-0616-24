@@ -31,6 +31,13 @@ export interface IStore {
   updateOperation(opId: ID, updates: Partial<Operation>): void;
 
   queryAudit(query: AuditQuery): { items: Operation[]; total: number };
+  getAuditDetail(boardId: ID, opId: ID): {
+    operation: Operation | undefined;
+    originalOp?: Operation;
+    undoOp?: Operation;
+    redoOp?: Operation;
+    loserOp?: Operation;
+  };
 
   getUser(userId: ID): User | undefined;
   saveUser(user: User): void;
@@ -224,6 +231,43 @@ export class InMemoryStore implements IStore {
     const items = filtered.slice(offset, offset + limit);
 
     return { items, total };
+  }
+
+  getAuditDetail(boardId: ID, opId: ID): {
+    operation: Operation | undefined;
+    originalOp?: Operation;
+    undoOp?: Operation;
+    redoOp?: Operation;
+    loserOp?: Operation;
+  } {
+    const operation = this.operationIndex.get(opId);
+    if (!operation || operation.boardId !== boardId) return { operation: undefined };
+
+    const result: any = { operation };
+
+    if (operation.compensatesOpId) {
+      result.originalOp = this.operationIndex.get(operation.compensatesOpId);
+    }
+    if (operation.undoneByOpId) {
+      result.undoOp = this.operationIndex.get(operation.undoneByOpId);
+    }
+    if (operation.redoneByOpId) {
+      result.redoOp = this.operationIndex.get(operation.redoneByOpId);
+    }
+    if (operation.conflictResolution?.winnerOp?.id && operation.conflictResolution.winnerOp.id !== opId) {
+      result.loserOp = operation;
+    }
+    if (operation.status === 'applied' && operation.conflictResolution?.winnerOp?.id === opId) {
+      const ops = this.operations.get(boardId) ?? [];
+      const loser = ops.find(o =>
+        o.status === 'rejected' &&
+        o.conflictResolution?.winnerOp?.id === opId &&
+        o.id !== opId
+      );
+      if (loser) result.loserOp = loser;
+    }
+
+    return result;
   }
 
   hasClientOp(boardId: ID, clientOpId: string): boolean {

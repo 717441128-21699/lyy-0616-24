@@ -339,6 +339,37 @@ export interface SyncResponse {
   latestVersionVector: Record<ID, number>;
 }
 
+export interface AuditDetailQuery {
+  boardId: ID;
+  opId: ID;
+}
+
+export interface AuditDetailResponse {
+  operation: Operation;
+  userName?: string;
+  boardTitle?: string;
+  /** 如果是 undo/redo：对应的原始操作 */
+  originalOp?: Operation;
+  /** 如果是原始操作：撤销它的 undo 操作 */
+  undoOp?: Operation;
+  /** 如果是原始操作：重做它的 redo 操作 */
+  redoOp?: Operation;
+  /** 冲突中胜出的操作（如果有冲突） */
+  winnerOp?: Operation;
+  /** 冲突中被拒的操作（如果当前操作是 winner，这里是 loser） */
+  loserOp?: Operation;
+  /** 受影响实体最终状态快照（卡片/列） */
+  finalSnapshot?: {
+    type: 'card' | 'column' | 'board';
+    id: ID;
+    state: Partial<Card> | Partial<Column> | Partial<Board>;
+  };
+  /** 拒绝原因（被拒时） */
+  rejectionReason?: string;
+  /** 冲突处理结果 */
+  conflictResolution?: ConflictResolution;
+}
+
 export interface PresenceInfo {
   userId: ID;
   userName: string;

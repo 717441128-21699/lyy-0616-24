@@ -151,7 +151,7 @@ export class RealtimeServer {
     return {
       ok: true,
       state: syncResult?.fullSyncRequired ? syncResult.latestState : state,
-      opsToApply: syncResult?.fullSyncRequired ? this.store.getAllOperations(boardId) : (syncResult?.opsToApply ?? []),
+      opsToApply: syncResult?.opsToApply ?? [],
       acceptedOps: syncResult?.acceptedOps ?? [],
       rejectedOps: syncResult?.rejectedOps ?? [],
       fullSyncRequired: syncResult?.fullSyncRequired ?? false,
@@ -313,8 +313,10 @@ export class RealtimeServer {
         }
       }
       const finalState = this.store.getBoardState(req.boardId)!;
+      const allOps = this.store.getAllOperations(req.boardId);
+      const remoteAppliedOps = allOps.filter(op => op.userId !== auth.userId && op.status === 'applied');
       return {
-        opsToApply: [],
+        opsToApply: remoteAppliedOps,
         acceptedOps,
         rejectedOps,
         latestState: finalState,

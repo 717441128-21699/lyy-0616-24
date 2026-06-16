@@ -374,5 +374,135 @@ export function createKanbanRouter(options: KanbanRouterOptions) {
     });
   });
 
+  router.get('/boards/:boardId/audit/export', (req: Request, res: Response) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return;
+    const { boardId } = req.params;
+    try {
+      permissions.checkPermission(boardId, auth.userId, 'board:read');
+    } catch (e) {
+      handlePermissionError(res, e);
+      return;
+    }
+    const board = store.getBoard(boardId);
+    if (!board) {
+      res.status(404).json({ error: 'Board not found' });
+      return;
+    }
+    const { userId, opType, since, until, format = 'json', includeRejected } = req.query;
+    const { items } = store.queryAudit({
+      boardId,
+      userId: userId as string | undefined,
+      opType: opType as any | undefined,
+      since: since ? Number(since) : undefined,
+      until: until ? Number(until) : undefined,
+      limit: 10000,
+      offset: 0,
+      includeRejected: includeRejected === 'true' || includeRejected === '1'
+    });
+
+    const memberMap = new Map<ID, string>();
+    for (const m of board.members) {
+      const u = store.getUser(m.userId);
+      memberMap.set(m.userId, u?.name ?? m.userId);
+    }
+
+    if (format === 'csv') {
+      const header = ['timestamp', 'opId', 'opType', 'userId', 'userName', 'boardId', 'boardTitle', 'status', 'rejectionReason', 'conflictStrategy', 'compensatesOpId', 'undoneByOpId', 'redoneByOpId'];
+      const rows = items.map(op => [
+        new Date(op.timestamp).toISOString(),
+        op.id,
+        op.type,
+        op.userId,
+        memberMap.get(op.userId) ?? '',
+        boardId,
+        board.title,
+        op.status ?? '',
+        op.rejectionReason ?? '',
+        op.conflictResolution?.strategy ?? '',
+        op.compensatesOpId ?? '',
+        op.undoneByOpId ?? '',
+        op.redoneByOpId ?? ''
+      ].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
+      const csv = [header.join(','), ...rows].join('\n');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="audit-${boardId}-${Date.now()}.csv"`);
+      res.send('\ufeff' + csv);
+      return;
+    }
+
+    const enriched = items.map(op => ({
+      ...op,
+      userName: memberMap.get(op.userId) ?? op.userId,
+      boardTitle: board.title
+    }));
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="audit-${boardId}-${Date.now()}.json"`);
+    res.json({
+      board: { id: board.id, title: board.title },
+      exportedAt: Date.now(),
+      count: enriched.length,
+      items: enriched
+    });
+  });
+
+  router.get('/boards/:boardId/audit/:opId', (req: Request, res: Response) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return;
+    const { boardId, opId } = req.params;
+    try {
+      permissions.checkPermission(boardId, auth.userId, 'board:read');
+    } catch (e) {
+      handlePermissionError(res, e);
+      return;
+    }
+    const board = store.getBoard(boardId);
+    if (!board) {
+      res.status(404).json({ error: 'Board not found' });
+      return;
+    }
+    const detail = store.getAuditDetail(boardId, opId);
+    if (!detail.operation) {
+      res.status(404).json({ error: 'Operation not found' });
+      return;
+    }
+    const user = store.getUser(detail.operation.userId);
+    const state = store.getBoardState(boardId);
+
+    let finalSnapshot: any = undefined;
+    const op = detail.operation;
+    if (op.type === 'CREATE_CARD' || op.type === 'UPDATE_CARD' || op.type === 'MOVE_CARD') {
+      const cardId = (op.payload as any).cardId;
+      const card = store.getCard(cardId);
+      if (card) finalSnapshot = { type: 'card', id: cardId, state: card };
+    } else if (op.type === 'DELETE_CARD') {
+      finalSnapshot = { type: 'card', id: (op.payload as any).cardId, state: (op.payload as any).cardSnapshot, deleted: true };
+    } else if (op.type === 'CREATE_COLUMN' || op.type === 'UPDATE_COLUMN' || op.type === 'MOVE_COLUMN') {
+      const colId = (op.payload as any).columnId;
+      const col = store.getColumn(colId);
+      if (col) finalSnapshot = { type: 'column', id: colId, state: col };
+    } else if (op.type === 'DELETE_COLUMN') {
+      finalSnapshot = { type: 'column', id: (op.payload as any).columnId, state: (op.payload as any).columnSnapshot, deleted: true };
+    }
+    if (!finalSnapshot && op.conflictResolution?.finalSnapshot) {
+      finalSnapshot = op.conflictResolution.finalSnapshot;
+    }
+
+    res.json({
+      operation: detail.operation,
+      userName: user?.name,
+      boardTitle: board?.title,
+      originalOp: detail.originalOp,
+      undoOp: detail.undoOp,
+      redoOp: detail.redoOp,
+      winnerOp: detail.operation.conflictResolution?.winnerOp,
+      loserOp: detail.loserOp,
+      finalSnapshot,
+      rejectionReason: detail.operation.rejectionReason,
+      conflictResolution: detail.operation.conflictResolution,
+      latestVersionVector: state?.versionVector
+    });
+  });
+
   return router;
 }
