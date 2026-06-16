@@ -47,7 +47,7 @@ function get(path, token) {
     return new Promise((resolve, reject) => {
         const url = new URL(path, BASE);
         const options = {
-            hostname: url.hostname, port: url.port, path: url.pathname,
+            hostname: url.hostname, port: url.port, path: url.pathname + url.search,
             method: 'GET', headers: { Authorization: `Bearer ${token}` }
         };
         const req = http_1.default.request(options, res => {
@@ -293,10 +293,21 @@ async function main() {
         const totalRejected = syncResult.rejectedOps.length;
         const totalLocal = totalAccepted + totalRejected;
         assert(totalLocal === 1, `Exactly 1 local op resolved (accepted=${totalAccepted} + rejected=${totalRejected})`);
+        const remoteOpIds = new Set(syncResult.opsToApply.map((op) => op.id));
+        const acceptedOpIds = new Set(syncResult.acceptedOps.map((a) => a.opId));
+        const rejectedOpIds = new Set(syncResult.rejectedOps.map((r) => r.opId));
+        let overlapRemoteAccepted = 0;
+        for (const id of acceptedOpIds)
+            if (remoteOpIds.has(id))
+                overlapRemoteAccepted++;
+        assert(overlapRemoteAccepted === 0, 'No overlap between opsToApply and acceptedOps');
+        const allRemoteAreOtherUsers = syncResult.opsToApply.every((op) => op.userId !== 'userA');
+        assert(allRemoteAreOtherUsers, 'All opsToApply are from other users (not current user)');
         if (totalRejected > 0) {
             const rej = syncResult.rejectedOps[0];
             assert(!!rej.reason, `Rejected has reason: ${rej.reason}`);
             assert(!!rej.clientOpId, 'Rejected has clientOpId');
+            assert(rej.code === 'OPERATION_REJECTED', 'Rejected has code=OPERATION_REJECTED');
         }
         console.log(`  📊 Sync breakdown: remote=${totalRemote}, accepted=${totalAccepted}, rejected=${totalRejected}`);
         sockA2.disconnect();
@@ -353,6 +364,82 @@ async function main() {
         console.log(`  📊 Winner columns across 5 runs: ${winnerCols.join(', ')}`);
         const allInTarget = winnerCols.every(c => c !== 'unknown');
         assert(allInTarget, 'All winners in valid target columns');
+    }
+    console.log('\n--- Test 6: Audit query API (filter by user/type/status) ---');
+    {
+        const auditAll = await get(`/api/boards/${boardId}/audit?includeRejected=true`, userA);
+        assert(Array.isArray(auditAll.items), 'Audit returns items array');
+        assert(typeof auditAll.total === 'number', 'Audit returns total count');
+        assert(auditAll.items.length > 0, 'Audit has at least one record');
+        const auditUserA = await get(`/api/boards/${boardId}/audit?userId=userA&includeRejected=true`, userA);
+        const allUserA = auditUserA.items.every((op) => op.userId === 'userA');
+        assert(allUserA, 'Filter by userId works correctly');
+        const auditCreateCard = await get(`/api/boards/${boardId}/audit?opType=CREATE_CARD`, userA);
+        const allCreate = auditCreateCard.items.every((op) => op.type === 'CREATE_CARD');
+        assert(allCreate, 'Filter by opType works correctly');
+        const auditRejected = await get(`/api/boards/${boardId}/audit?includeRejected=true&opType=MOVE_CARD`, userA);
+        const hasRejected = auditRejected.items.some((op) => op.status === 'rejected');
+        assert(hasRejected, 'Audit includes rejected operations when includeRejected=true');
+        const auditNoRejected = await get(`/api/boards/${boardId}/audit?opType=MOVE_CARD`, userA);
+        const onlyApplied = auditNoRejected.items.every((op) => op.status === 'applied');
+        assert(onlyApplied, 'By default audit excludes rejected operations');
+        const rejectedOp = auditRejected.items.find((op) => op.status === 'rejected');
+        if (rejectedOp) {
+            assert(!!rejectedOp.rejectionReason, 'Rejected op has rejectionReason');
+            assert(!!rejectedOp.conflictResolution, 'Rejected op has conflictResolution');
+            assert(rejectedOp.conflictResolution.strategy === 'FIRST_WINS' || rejectedOp.conflictResolution.strategy === 'REJECT', 'Conflict resolution strategy is FIRST_WINS');
+        }
+        const auditPaged = await get(`/api/boards/${boardId}/audit?limit=3&offset=0`, userA);
+        assert(auditPaged.items.length <= 3, 'Pagination limit works');
+        assert(auditPaged.limit === 3, 'Response includes limit');
+        assert(auditPaged.offset === 0, 'Response includes offset');
+        console.log(`  📊 Audit records: total=${auditAll.total}, userA=${auditUserA.items.length}, CREATE_CARD=${auditCreateCard.items.length}`);
+    }
+    console.log('\n--- Test 7: Undo/redo operations in audit with bidirectional links ---');
+    {
+        const sock = await createSocket(userA);
+        await joinBoard(sock, boardId);
+        await wait(200);
+        const preState = (await get(`/api/boards/${boardId}`, userA)).state;
+        const colId = preState.columns[0].id;
+        const cardId = `card_undo_${Date.now()}`;
+        const createRes = await submitOp(sock, {
+            id: `op_undotest_create_${Date.now()}`, type: 'CREATE_CARD', boardId, userId: 'userA',
+            timestamp: Date.now(), lamport: preState.lamportClock + 1,
+            versionVector: { ...preState.versionVector },
+            payload: { cardId, columnId: colId, title: 'Undo Test Card', description: 'test desc', afterCardId: null, labels: ['test'], assignees: ['userA'] }
+        });
+        assert(createRes.ok === true, 'Create card for undo test');
+        const createOpId = createRes.appliedOp.id;
+        const undoRes = await new Promise((resolve) => {
+            sock.emit('board:undo', { boardId }, (ack) => resolve(ack));
+        });
+        assert(undoRes.ok === true, 'Undo succeeded');
+        assert(!!undoRes.op, 'Undo returns op');
+        const undoOpId = undoRes.op.id;
+        const auditAfterUndo = await get(`/api/boards/${boardId}/audit?includeRejected=true&limit=50`, userA);
+        const createOpInAudit = auditAfterUndo.items.find((op) => op.id === createOpId);
+        const undoOpInAudit = auditAfterUndo.items.find((op) => op.id === undoOpId);
+        assert(!!createOpInAudit, 'Original create op found in audit');
+        assert(!!undoOpInAudit, 'Undo (delete) op found in audit');
+        assert(!!undoOpInAudit.compensatesOpId, 'Undo op has compensatesOpId');
+        assert(undoOpInAudit.compensatesOpId === createOpId, 'Undo compensates the original create op');
+        assert(!!createOpInAudit.undoneByOpId, 'Original op has undoneByOpId');
+        assert(createOpInAudit.undoneByOpId === undoOpId, 'Original op.undoneByOpId links to undo op');
+        const redoRes = await new Promise((resolve) => {
+            sock.emit('board:redo', { boardId }, (ack) => resolve(ack));
+        });
+        assert(redoRes.ok === true, 'Redo succeeded');
+        const redoOpId = redoRes.op.id;
+        const auditAfterRedo = await get(`/api/boards/${boardId}/audit?includeRejected=true&limit=50`, userA);
+        const redoOpInAudit = auditAfterRedo.items.find((op) => op.id === redoOpId);
+        const createOpAfterRedo = auditAfterRedo.items.find((op) => op.id === createOpId);
+        assert(!!redoOpInAudit, 'Redo op found in audit');
+        assert(redoOpInAudit.compensatesOpId === createOpId, 'Redo op has compensatesOpId pointing to original');
+        assert(!!createOpAfterRedo.redoneByOpId, 'Original op has redoneByOpId after redo');
+        assert(createOpAfterRedo.redoneByOpId === redoOpId, 'Original op.redoneByOpId links to redo op');
+        sock.disconnect();
+        console.log(`  📊 Undo/redo audit: createOp=${createOpId}, undoOp=${undoOpId}, redoOp=${redoOpId}`);
     }
     console.log('\n' + '='.repeat(60));
     console.log(`\n🏁 Results: ${passed} passed, ${failed} failed\n`);

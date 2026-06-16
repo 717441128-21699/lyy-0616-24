@@ -165,7 +165,7 @@ export function createKanbanRouter(options: KanbanRouterOptions) {
       res.status(409).json({ error: result.error, conflict: result.conflict });
       return;
     }
-    if (result.inverseOp) undoManager.recordInverseOp(auth.userId, boardId, result.inverseOp);
+    if (result.inverseOp && result.appliedOp) undoManager.recordInverseOp(auth.userId, boardId, result.inverseOp, result.appliedOp);
     emitOperationApplied(boardId, result.appliedOp!);
     res.json({ board: result.stateAfter.board, op: result.appliedOp });
   });
@@ -343,6 +343,35 @@ export function createKanbanRouter(options: KanbanRouterOptions) {
     }
     const ops = store.getAllOperations(boardId);
     res.json({ operations: ops });
+  });
+
+  router.get('/boards/:boardId/audit', (req: Request, res: Response) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return;
+    const { boardId } = req.params;
+    try {
+      permissions.checkPermission(boardId, auth.userId, 'board:read');
+    } catch (e) {
+      handlePermissionError(res, e);
+      return;
+    }
+    const { userId, opType, since, until, limit, offset, includeRejected } = req.query;
+    const result = store.queryAudit({
+      boardId,
+      userId: userId as string | undefined,
+      opType: opType as any | undefined,
+      since: since ? Number(since) : undefined,
+      until: until ? Number(until) : undefined,
+      limit: limit ? Number(limit) : undefined,
+      offset: offset ? Number(offset) : undefined,
+      includeRejected: includeRejected === 'true' || includeRejected === '1'
+    });
+    res.json({
+      items: result.items,
+      total: result.total,
+      limit: limit ? Number(limit) : 100,
+      offset: offset ? Number(offset) : 0
+    });
   });
 
   return router;

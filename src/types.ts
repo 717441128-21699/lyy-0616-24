@@ -59,7 +59,11 @@ export type OperationType =
   | 'UPDATE_COLUMN'
   | 'DELETE_COLUMN'
   | 'MOVE_COLUMN'
-  | 'UPDATE_BOARD';
+  | 'UPDATE_BOARD'
+  | 'UNDO'
+  | 'REDO';
+
+export type OperationStatus = 'applied' | 'rejected';
 
 export interface BaseOperation {
   id: ID;
@@ -73,6 +77,18 @@ export interface BaseOperation {
   versionVector: Record<ID, number>;
   /** 客户端生成的用于幂等去重 */
   clientOpId?: string;
+  /** 操作执行结果状态 */
+  status?: OperationStatus;
+  /** 被拒绝时的原因 */
+  rejectionReason?: string;
+  /** 冲突处理策略及结果（如有冲突） */
+  conflictResolution?: ConflictResolution;
+  /** undo/redo 操作：补偿了哪个原始操作 */
+  compensatesOpId?: ID;
+  /** 原操作：被哪个 undo 操作撤销了 */
+  undoneByOpId?: ID;
+  /** 原操作：被哪个 redo 操作重做了 */
+  redoneByOpId?: ID;
 }
 
 export interface CreateCardOp extends BaseOperation {
@@ -178,6 +194,30 @@ export interface UpdateBoardOp extends BaseOperation {
   };
 }
 
+export interface UndoOp extends BaseOperation {
+  type: 'UNDO';
+  payload: {
+    /** 被撤销的原始操作 ID */
+    originalOpId: ID;
+    /** 被撤销的原始操作类型 */
+    originalOpType: OperationType;
+    /** 实际执行的补偿操作（反向操作） */
+    inverseOp: Operation;
+  };
+}
+
+export interface RedoOp extends BaseOperation {
+  type: 'REDO';
+  payload: {
+    /** 重做的原始操作 ID */
+    originalOpId: ID;
+    /** 重做的原始操作类型 */
+    originalOpType: OperationType;
+    /** 实际执行的重做操作 */
+    redoOp: Operation;
+  };
+}
+
 export type Operation =
   | CreateCardOp
   | UpdateCardOp
@@ -187,9 +227,22 @@ export type Operation =
   | UpdateColumnOp
   | DeleteColumnOp
   | MoveColumnOp
-  | UpdateBoardOp;
+  | UpdateBoardOp
+  | UndoOp
+  | RedoOp;
 
 export type InverseOperation = Operation;
+
+export interface AuditQuery {
+  boardId: ID;
+  userId?: ID;
+  opType?: OperationType;
+  since?: number;
+  until?: number;
+  limit?: number;
+  offset?: number;
+  includeRejected?: boolean;
+}
 
 export interface ConflictResolution {
   resolved: boolean;

@@ -221,8 +221,8 @@ export class RealtimeServer {
       };
     }
 
-    if (result.inverseOp) {
-      this.undoManager.recordInverseOp(auth.userId, op.boardId, result.inverseOp);
+    if (result.inverseOp && result.appliedOp) {
+      this.undoManager.recordInverseOp(auth.userId, op.boardId, result.inverseOp, result.appliedOp);
     }
 
     const applied = result.appliedOp!;
@@ -302,7 +302,7 @@ export class RealtimeServer {
           this.permissions.checkCanApplyOperation(auth.userId, pendingOp);
           const r = this.engine.applyOperation(pendingOp);
           if (r.success && r.appliedOp) {
-            if (r.inverseOp) this.undoManager.recordInverseOp(auth.userId, req.boardId, r.inverseOp);
+            if (r.inverseOp) this.undoManager.recordInverseOp(auth.userId, req.boardId, r.inverseOp, r.appliedOp);
             this.broadcastOperation(req.boardId, r.appliedOp, socket.id);
             pushAccepted(pendingOp, r.appliedOp);
           } else {
@@ -324,7 +324,7 @@ export class RealtimeServer {
     }
 
     const missedOps = this.store.getOperationsAfter(req.boardId, req.lastVersionVector);
-    opsToApply.push(...missedOps);
+    opsToApply.push(...missedOps.filter(op => op.userId !== auth.userId && op.status === 'applied'));
 
     for (const pendingOp of req.pendingOps) {
       pendingOp.userId = auth.userId;
@@ -340,10 +340,10 @@ export class RealtimeServer {
         }
         const r = this.engine.applyOperation(pendingOp);
         if (r.success && r.appliedOp) {
-          if (r.inverseOp) this.undoManager.recordInverseOp(auth.userId, req.boardId, r.inverseOp);
+          if (r.inverseOp) this.undoManager.recordInverseOp(auth.userId, req.boardId, r.inverseOp, r.appliedOp);
           this.broadcastOperation(req.boardId, r.appliedOp, socket.id);
           const finalOpsAfterApply = this.store.getOperationsAfter(req.boardId, this.latestVVOfOps(opsToApply));
-          opsToApply.push(...finalOpsAfterApply);
+          opsToApply.push(...finalOpsAfterApply.filter(op => op.userId !== auth.userId && op.status === 'applied'));
           pushAccepted(pendingOp, r.appliedOp);
         } else {
           pushRejected(pendingOp, r.error ?? 'rejected', 'OPERATION_REJECTED', r.rollbackSnapshots);

@@ -357,6 +357,10 @@ export class OperationEngine {
 
     const preconditionCheck = this.checkPreconditions(op, clonedState);
     if (preconditionCheck) {
+      op.status = 'rejected';
+      op.rejectionReason = preconditionCheck.error;
+      op.conflictResolution = preconditionCheck.conflict;
+      this.store.appendRejectedOperation(op);
       return {
         success: false,
         conflict: preconditionCheck.conflict,
@@ -367,6 +371,10 @@ export class OperationEngine {
     }
 
     if (conflict?.discardIncoming) {
+      op.status = 'rejected';
+      op.rejectionReason = conflict.reason;
+      op.conflictResolution = conflict;
+      this.store.appendRejectedOperation(op);
       return {
         success: false,
         conflict,
@@ -420,6 +428,9 @@ export class OperationEngine {
       };
     }
 
+    if (conflict) {
+      (opToApply as any).conflictResolution = conflict;
+    }
     this.store.appendOperation(opToApply);
     this.store.saveBoardState(op.boardId, clonedState);
     this.persistStateToEntities(clonedState);

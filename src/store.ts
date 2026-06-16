@@ -1,5 +1,5 @@
 import {
-  Board, Card, Column, Operation, BoardState, ID, User, BoardMember, UserUndoStack, PresenceInfo
+  Board, Card, Column, Operation, BoardState, ID, User, BoardMember, UserUndoStack, PresenceInfo, AuditQuery, OperationType, OperationStatus
 } from './types';
 import { compareOrderKeys } from './fractional-indexing';
 
@@ -24,9 +24,13 @@ export interface IStore {
   saveBoardState(boardId: ID, state: BoardState): void;
 
   appendOperation(op: Operation): void;
+  appendRejectedOperation(op: Operation): void;
   getOperationsAfter(boardId: ID, versionVector: Record<ID, number>): Operation[];
   getAllOperations(boardId: ID): Operation[];
   getOperationById(opId: ID): Operation | undefined;
+  updateOperation(opId: ID, updates: Partial<Operation>): void;
+
+  queryAudit(query: AuditQuery): { items: Operation[]; total: number };
 
   getUser(userId: ID): User | undefined;
   saveUser(user: User): void;
@@ -48,6 +52,8 @@ export interface IStore {
   removeMember(boardId: ID, userId: ID): void;
   getMember(boardId: ID, userId: ID): BoardMember | undefined;
   updateMemberRole(boardId: ID, userId: ID, role: BoardMember['role']): void;
+
+  hasClientOp(boardId: ID, clientOpId: string): boolean;
 }
 
 export class InMemoryStore implements IStore {
@@ -177,8 +183,47 @@ export class InMemoryStore implements IStore {
       }
       this.clientOpIds.get(op.boardId)!.add(op.clientOpId);
     }
+    op.status = 'applied';
     this.operations.get(op.boardId)!.push(op);
     this.operationIndex.set(op.id, op);
+  }
+
+  appendRejectedOperation(op: Operation): void {
+    op.status = 'rejected';
+    if (!this.operations.has(op.boardId)) {
+      this.operations.set(op.boardId, []);
+    }
+    this.operations.get(op.boardId)!.push(op);
+    this.operationIndex.set(op.id, op);
+  }
+
+  updateOperation(opId: ID, updates: Partial<Operation>): void {
+    const op = this.operationIndex.get(opId);
+    if (op) {
+      Object.assign(op, updates);
+    }
+  }
+
+  queryAudit(query: AuditQuery): { items: Operation[]; total: number } {
+    const ops = this.operations.get(query.boardId) ?? [];
+    let filtered = ops.filter(op => {
+      if (query.userId && op.userId !== query.userId) return false;
+      if (query.opType && op.type !== query.opType) return false;
+      if (query.since !== undefined && op.timestamp < query.since) return false;
+      if (query.until !== undefined && op.timestamp > query.until) return false;
+      if (!query.includeRejected && op.status === 'rejected') return false;
+      return true;
+    });
+
+    filtered.sort((a, b) => b.timestamp - a.timestamp || b.lamport - a.lamport);
+
+    const total = filtered.length;
+
+    const offset = query.offset ?? 0;
+    const limit = query.limit ?? 100;
+    const items = filtered.slice(offset, offset + limit);
+
+    return { items, total };
   }
 
   hasClientOp(boardId: ID, clientOpId: string): boolean {
